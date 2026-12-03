@@ -38,7 +38,7 @@ cargo test                                   # the app: grader, methods, bench, 
 pip install -r requirements.txt && pytest    # the Colab side: gateway and notebook
 ```
 
-Settings come from environment variables: `TTS_PORT` (default 8000), `TTS_HOST`, `TTS_DB` (default `runs/tts.db`), `TTS_DATA` (default `data/math500.jsonl`) and `TTS_MOCK_DELAY` (seconds per word for the fake model).
+Settings come from environment variables: `TTS_PORT` (default 8000), `TTS_HOST`, `TTS_DB` (default `runs/tts.db`), `TTS_DATA` (default `data/math500.jsonl`), `TTS_MOCK_DELAY` (seconds per word for the fake model) and `TTS_ALLOWED_HOSTS`. The site answers only to IP addresses and `localhost`, so other websites can't reach it through DNS rebinding. To open it under a host name, such as `my-pc.lan` on your network, list that name in `TTS_ALLOWED_HOSTS` (comma-separated).
 
 ## Moving from the Python version
 

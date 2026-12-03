@@ -33,7 +33,7 @@ impl Drop for TempDir {
 async fn app() -> App {
     let dir = std::env::temp_dir().join(format!("monkey-server-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
-    let cfg = Config { data: FIXTURE.into(), db: dir.join("t.db"), mock_delay: 0.0 };
+    let cfg = Config { data: FIXTURE.into(), db: dir.join("t.db"), mock_delay: 0.0, allowed_hosts: vec![] };
     let state = AppState::new(cfg).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -320,4 +320,25 @@ async fn bench_start_reconnects_instead_of_409() {
     a.state.set_backend(Arc::new(Dropped { connected: false.into(), hang: false })).await;
     let (code, _) = a.post("/api/bench", json!({"per_level": 1, "methods": ["pool"], "pool_size": 1})).await;
     assert_eq!(code, 200);
+}
+
+#[tokio::test]
+async fn rebound_domain_names_are_refused() {
+    let a = app().await;
+    let port = a.base.rsplit(':').next().unwrap().to_string();
+    let get = |host: String| a.http.get(format!("{}/api/runs", a.base)).header("host", host).send();
+    assert_eq!(get(format!("evil.example:{port}")).await.unwrap().status().as_u16(), 403);
+    assert_eq!(get(format!("localhost:{port}")).await.unwrap().status().as_u16(), 200);
+    // Same-origin by the browser's rules, but under a rebound name: still refused.
+    let r = a
+        .http
+        .post(format!("{}/api/bench", a.base))
+        .header("host", format!("evil.example:{port}"))
+        .header("origin", format!("http://evil.example:{port}"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 403);
 }
