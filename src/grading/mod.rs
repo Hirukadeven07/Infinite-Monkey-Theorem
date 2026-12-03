@@ -1,4 +1,12 @@
 //! Answer extraction and equivalence checking.
+//!
+//! The Python version of the app graded with math-verify (sympy). This is a self-contained
+//! replacement: no sympy, no process pool, and no timeouts needed, since every check runs in
+//! bounded time. tests/grading_corpus.rs keeps its verdicts in line with math-verify's.
+
+mod equiv;
+mod latex;
+mod num;
 
 use std::sync::LazyLock;
 
@@ -31,6 +39,14 @@ pub fn extract_boxed(text: &str) -> Option<String> {
     None
 }
 
+/// Whether `pred` is a correct answer for `gold`. Missing or blank predictions are wrong.
+pub fn is_correct(pred: Option<&str>, gold: &str) -> bool {
+    match pred {
+        Some(p) if !p.trim().is_empty() => equiv::equivalent(p, gold),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,5 +74,38 @@ mod tests {
     #[test]
     fn empty_boxed_is_no_answer() {
         assert_eq!(extract_boxed(r"so \boxed{ }"), None);
+    }
+
+    #[test]
+    fn equivalent_forms() {
+        for (pred, gold) in [
+            (r"\frac12", r"\frac{1}{2}"),
+            ("0.5", r"\frac{1}{2}"),
+            (r"\dfrac{3}{4}", r"\frac{3}{4}"),
+            ("(1,2)", "(1, 2)"),
+            (r"2\sqrt{2}", r"\sqrt{8}"),
+            (r"\left( 3, \frac{\pi}{2} \right)", r"\left( 3, \frac{\pi}{2} \right)"),
+        ] {
+            assert!(is_correct(Some(pred), gold), "{pred} vs {gold}");
+        }
+    }
+
+    #[test]
+    fn not_equivalent() {
+        assert!(!is_correct(Some("3"), "4"));
+    }
+
+    #[test]
+    fn none_and_garbage_are_wrong() {
+        assert!(!is_correct(None, "4"));
+        assert!(!is_correct(Some("4"), r"\frac{{{"));
+    }
+
+    #[test]
+    fn pathological_answers_are_fast_and_wrong() {
+        let t = std::time::Instant::now();
+        assert!(!is_correct(Some(r"10^{10^{10}}"), "5"));
+        assert!(!is_correct(Some(&"(".repeat(5000)), "5"));
+        assert!(t.elapsed().as_millis() < 500);
     }
 }
