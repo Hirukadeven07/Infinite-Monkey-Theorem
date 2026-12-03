@@ -1,5 +1,7 @@
 pub mod aggregate;
 pub mod backend;
+pub mod bench;
+pub mod colab;
 pub mod data;
 pub mod grading;
 pub mod methods;
