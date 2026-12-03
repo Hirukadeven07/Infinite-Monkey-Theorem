@@ -10,4 +10,5 @@ pub mod mock;
 pub mod prompts;
 pub mod pyrand;
 pub mod schema;
+pub mod server;
 pub mod store;
