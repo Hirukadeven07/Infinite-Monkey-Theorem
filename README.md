@@ -40,6 +40,16 @@ pip install -r requirements.txt && pytest    # the Colab side: gateway and noteb
 
 Settings come from environment variables: `TTS_PORT` (default 8000), `TTS_HOST`, `TTS_DB` (default `runs/tts.db`), `TTS_DATA` (default `data/math500.jsonl`) and `TTS_MOCK_DELAY` (seconds per word for the fake model).
 
+## Moving from the Python version
+
+The site used to be a Python app started with uvicorn; it is now a single Rust program.
+
+- Install Rust, then start the site with `cargo run --release`. You no longer need the `.venv`, except to run the Colab-side tests.
+- Your existing `runs/tts.db` and `data/math500.jsonl` work as they are: old runs open, and paused benchmarks resume.
+- On first start the database switches to SQLite's WAL mode, which makes saving results much faster. Two files appear next to it, `tts.db-wal` and `tts.db-shm`. Copy them with `tts.db`, or stop the site before copying it.
+- `TTS_DB`, `TTS_DATA` and `TTS_MOCK_DELAY` mean what they did. Use `TTS_HOST` and `TTS_PORT` instead of uvicorn's `--host` and `--port`.
+- The Colab notebook hasn't changed.
+
 ## When you're done
 
 Stop the Colab runtime: in Colab, go to **Runtime → Manage sessions → Terminate**. Closing the notebook doesn't stop it, and it keeps using compute units.

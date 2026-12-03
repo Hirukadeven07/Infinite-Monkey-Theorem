@@ -65,7 +65,14 @@ impl Store {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             let _ = std::fs::create_dir_all(dir);
         }
-        Self::init(Connection::open(path)?)
+        let conn = Connection::open(path)?;
+        // WAL with NORMAL sync: a commit no longer waits for a full fsync (about 9 ms each on
+        // Windows), and a crash can lose at most the last commits, never corrupt the file.
+        // Resume redoes any item whose commit was lost.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Self::init(conn)
     }
 
     pub fn in_memory() -> StoreResult<Store> {
@@ -123,25 +130,7 @@ impl Store {
     ) -> StoreResult<()> {
         self.with(|db| {
             let tx = db.transaction()?;
-            {
-                let mut st = tx.prepare("INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?)")?;
-                for s in samples {
-                    let prm = serde_json::to_string(&s.prm_steps).unwrap_or_else(|_| "null".into());
-                    st.execute(params![
-                        run_id,
-                        qid,
-                        method,
-                        budget,
-                        s.idx as i64,
-                        s.text,
-                        s.answer,
-                        s.correct as i64,
-                        prm,
-                        s.tokens,
-                        s.seconds
-                    ])?;
-                }
-            }
+            insert_samples(&tx, run_id, qid, method, budget, samples)?;
             tx.commit()
         })
     }
@@ -170,12 +159,7 @@ impl Store {
     pub fn save_rows(&self, run_id: i64, rows: &[ResultRow]) -> StoreResult<()> {
         self.with(|db| {
             let tx = db.transaction()?;
-            {
-                let mut st = tx.prepare("INSERT OR REPLACE INTO results VALUES (?,?,?,?,?,?,?)")?;
-                for r in rows {
-                    st.execute(params![run_id, r.question_id, r.method, r.budget, r.accuracy, r.tokens, r.seconds])?;
-                }
-            }
+            insert_rows(&tx, run_id, rows)?;
             tx.commit()
         })
     }
@@ -208,12 +192,30 @@ impl Store {
         gpu: Option<&str>,
         detail: &Value,
     ) -> StoreResult<()> {
+        self.with(|db| insert_done(db, run_id, qid, item, budget, gpu, detail))
+    }
+
+    /// Save a finished bench item: its samples, result rows and done marker, all or nothing.
+    /// Without one transaction a crash between the writes would leave samples behind, and
+    /// resume would store them a second time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_item(
+        &self,
+        run_id: i64,
+        qid: &str,
+        item: &str,
+        budget: i64,
+        samples: &[SampleRecord],
+        rows: &[ResultRow],
+        gpu: Option<&str>,
+        detail: &Value,
+    ) -> StoreResult<()> {
         self.with(|db| {
-            db.execute(
-                "INSERT OR REPLACE INTO items_done VALUES (?,?,?,?,?,?)",
-                params![run_id, qid, item, budget, gpu, detail.to_string()],
-            )
-            .map(drop)
+            let tx = db.transaction()?;
+            insert_samples(&tx, run_id, qid, item, budget, samples)?;
+            insert_rows(&tx, run_id, rows)?;
+            insert_done(&tx, run_id, qid, item, budget, gpu, detail)?;
+            tx.commit()
         })
     }
 
@@ -238,6 +240,56 @@ impl Store {
             rows.collect()
         })
     }
+}
+
+fn insert_samples(
+    db: &Connection,
+    run_id: i64,
+    qid: &str,
+    method: &str,
+    budget: i64,
+    samples: &[SampleRecord],
+) -> StoreResult<()> {
+    let mut st = db.prepare_cached("INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?)")?;
+    for s in samples {
+        let prm = serde_json::to_string(&s.prm_steps).unwrap_or_else(|_| "null".into());
+        st.execute(params![
+            run_id,
+            qid,
+            method,
+            budget,
+            s.idx as i64,
+            s.text,
+            s.answer,
+            s.correct as i64,
+            prm,
+            s.tokens,
+            s.seconds
+        ])?;
+    }
+    Ok(())
+}
+
+fn insert_rows(db: &Connection, run_id: i64, rows: &[ResultRow]) -> StoreResult<()> {
+    let mut st = db.prepare_cached("INSERT OR REPLACE INTO results VALUES (?,?,?,?,?,?,?)")?;
+    for r in rows {
+        st.execute(params![run_id, r.question_id, r.method, r.budget, r.accuracy, r.tokens, r.seconds])?;
+    }
+    Ok(())
+}
+
+fn insert_done(
+    db: &Connection,
+    run_id: i64,
+    qid: &str,
+    item: &str,
+    budget: i64,
+    gpu: Option<&str>,
+    detail: &Value,
+) -> StoreResult<()> {
+    db.prepare_cached("INSERT OR REPLACE INTO items_done VALUES (?,?,?,?,?,?)")?
+        .execute(params![run_id, qid, item, budget, gpu, detail.to_string()])
+        .map(drop)
 }
 
 #[cfg(test)]
@@ -309,6 +361,50 @@ mod tests {
         assert_eq!(run.config["per_level"], 1);
         assert_eq!(run.lock["sampling"]["temperature"], 0.7);
         assert_eq!(st.samples(1, "q").unwrap()[0].prm_steps, None);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn sample() -> SampleRecord {
+        SampleRecord {
+            idx: 0,
+            text: "t".into(),
+            answer: Some("3".into()),
+            correct: true,
+            prm_steps: None,
+            tokens: 10,
+            seconds: 1.0,
+        }
+    }
+
+    #[test]
+    fn finish_item_writes_everything_or_nothing() {
+        let st = Store::in_memory().unwrap();
+        let rid = st.create_run("bench", &json!({}), &json!({})).unwrap();
+        let row = ResultRow::new("q", "beam", 4, 1.0, 10, 1.0);
+        st.finish_item(rid, "q", "beam", 4, &[sample()], std::slice::from_ref(&row), Some("L4"), &json!({})).unwrap();
+        assert_eq!((st.samples(rid, "q").unwrap().len(), st.rows(rid).unwrap().len()), (1, 1));
+        assert_eq!(st.done_items(rid).unwrap().len(), 1);
+
+        // The done marker fails: the samples and rows written before it must not stay.
+        st.with(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER no_done BEFORE INSERT ON items_done BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+        })
+        .unwrap();
+        let row2 = ResultRow::new("q2", "beam", 4, 0.0, 10, 1.0);
+        assert!(st.finish_item(rid, "q2", "beam", 4, &[sample()], &[row2], None, &json!({})).is_err());
+        assert!(st.samples(rid, "q2").unwrap().is_empty());
+        assert_eq!(st.rows(rid).unwrap(), vec![row]);
+    }
+
+    #[test]
+    fn file_databases_use_wal() {
+        let dir = std::env::temp_dir().join(format!("monkey-wal-{}", uuid::Uuid::new_v4().simple()));
+        let st = Store::open(&dir.join("t.db")).unwrap();
+        let mode: String = st.with(|db| db.query_row("PRAGMA journal_mode", [], |r| r.get(0))).unwrap();
+        assert_eq!(mode, "wal");
         drop(st);
         let _ = std::fs::remove_dir_all(dir);
     }

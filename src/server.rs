@@ -58,6 +58,7 @@ impl Config {
 pub struct AppState {
     pub questions: Arc<Vec<Question>>,
     by_id: HashMap<String, Question>,
+    levels: HashMap<String, i64>,
     backend: RwLock<Arc<dyn Backend>>,
     pub store: Arc<Store>,
     pub bench: Arc<BenchRunner>,
@@ -88,7 +89,10 @@ async fn load_questions(path: &std::path::Path) -> Result<Vec<Question>, String>
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        let text = reqwest::get(MATH500_URL)
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
+        let text = client
+            .get(MATH500_URL)
+            .send()
             .await
             .and_then(|r| r.error_for_status())
             .map_err(|e| format!("downloading MATH-500: {e}"))?
@@ -115,6 +119,7 @@ impl AppState {
         let backend: Arc<dyn Backend> = Arc::new(MockBackend::new(questions.clone()).with_delay(cfg.mock_delay));
         Ok(Arc::new(AppState {
             by_id: questions.iter().map(|q| (q.id.clone(), q.clone())).collect(),
+            levels: questions.iter().map(|q| (q.id.clone(), q.level)).collect(),
             bench: BenchRunner::new(store.clone(), questions.clone(), sampling),
             questions,
             backend: RwLock::new(backend),
@@ -136,10 +141,6 @@ impl AppState {
 
     pub async fn shutdown(&self) {
         self.backend().close().await;
-    }
-
-    fn levels(&self) -> HashMap<String, i64> {
-        self.questions.iter().map(|q| (q.id.clone(), q.level)).collect()
     }
 }
 
@@ -492,7 +493,7 @@ fn rows_of(st: &AppState, id: i64) -> AppResult<Vec<crate::metrics::ResultRow>> 
 async fn bench_metrics(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> AppResult<Json<Value>> {
     let run = require_run(&st, id)?;
     let rows = rows_of(&st, id)?;
-    let levels = st.levels();
+    let levels = &st.levels;
     let cur = curves(&rows);
     let mut by: BTreeMap<(String, i64), Vec<&crate::metrics::ResultRow>> = BTreeMap::new();
     for r in &rows {
@@ -508,8 +509,8 @@ async fn bench_metrics(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> 
     Ok(Json(json!({
         "progress": progress(&st, id),
         "baseline": cur.get(BASELINE).and_then(|c| c.get(&1)),
-        "by_level": level_table(&rows, &levels),
-        "compute_optimal": compute_optimal(&rows, &levels, seed),
+        "by_level": level_table(&rows, levels),
+        "compute_optimal": compute_optimal(&rows, levels, seed),
         "curves": cur,
         "cost": cost,
         "mock": run.config.get("mock").and_then(Value::as_bool).unwrap_or(false),
@@ -537,7 +538,7 @@ fn csv_field(s: &str) -> String {
 
 async fn export_csv(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> AppResult<Response> {
     require_run(&st, id)?;
-    let levels = st.levels();
+    let levels = &st.levels;
     let mut out = String::from("run_id,question_id,level,method,budget,accuracy,tokens,seconds\n");
     for r in rows_of(&st, id)? {
         let level = levels.get(&r.question_id).map_or(String::new(), i64::to_string);
@@ -561,7 +562,7 @@ async fn export_csv(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> App
 
 async fn export_json(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> AppResult<Response> {
     let run = require_run(&st, id)?;
-    let levels = st.levels();
+    let levels = &st.levels;
     let rows: Vec<Value> = rows_of(&st, id)?
         .into_iter()
         .map(|r| {
