@@ -1,0 +1,19 @@
+[package]
+name = "infinite-monkey"
+version = "0.1.0"
+edition = "2021"
+description = "Watch a small language model solve math problems many times at once, live in your browser."
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+hex = "0.4.3"
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
