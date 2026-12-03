@@ -33,7 +33,8 @@ use crate::store::{Run, Store};
 
 const METHODS: [&str; 4] = ["majority", "bon", "beam", "revisions"];
 
-/// Where the app keeps its files. Read from TTS_DATA, TTS_DB and TTS_MOCK_DELAY.
+/// Where the app keeps its files. Read from TTS_DATA, TTS_DB, TTS_MOCK_DELAY and
+/// TTS_ALLOWED_HOSTS.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// MATH-500 JSON lines; downloaded on first start if missing.
@@ -42,6 +43,8 @@ pub struct Config {
     pub db: PathBuf,
     /// Seconds per streamed word for the fake model.
     pub mock_delay: f64,
+    /// Host names, besides IP addresses and localhost, the site may be reached by.
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Config {
@@ -51,6 +54,11 @@ impl Config {
             data: var("TTS_DATA", "data/math500.jsonl").into(),
             db: var("TTS_DB", "runs/tts.db").into(),
             mock_delay: var("TTS_MOCK_DELAY", "0.02").parse().unwrap_or(0.02),
+            allowed_hosts: var("TTS_ALLOWED_HOSTS", "")
+                .split(',')
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect(),
         }
     }
 }
@@ -64,6 +72,7 @@ pub struct AppState {
     pub bench: Arc<BenchRunner>,
     sampling: Sampling,
     mock_delay: f64,
+    allowed_hosts: Vec<String>,
 }
 
 type AppResult<T> = Result<T, ApiError>;
@@ -126,6 +135,7 @@ impl AppState {
             store,
             sampling,
             mock_delay: cfg.mock_delay,
+            allowed_hosts: cfg.allowed_hosts,
         }))
     }
 
@@ -159,6 +169,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/bench/{id}/export.json", get(export_json))
         .route("/api/runs", get(runs))
         .layer(middleware::from_fn(refuse_cross_site_writes))
+        .layer(middleware::from_fn_with_state(state.clone(), refuse_unknown_hosts))
         .with_state(state)
 }
 
@@ -198,6 +209,30 @@ pub fn same_origin(origin: Option<&str>, host: Option<&str>) -> bool {
     let Some(origin) = origin.filter(|o| !o.is_empty()) else { return true };
     let netloc = origin.split_once("://").map_or("", |(_, rest)| rest.split('/').next().unwrap_or(""));
     netloc == host.unwrap_or("")
+}
+
+/// DNS rebinding: a website can point its own domain at 127.0.0.1, and the browser then treats
+/// this app as part of that site, so Origin matches Host and the check above passes. Such a
+/// request always names a domain in Host, so only IP addresses, localhost and the names in
+/// TTS_ALLOWED_HOSTS are served.
+pub fn host_allowed(host: Option<&str>, extra: &[String]) -> bool {
+    let Some(host) = host else { return true };
+    if host.starts_with('[') {
+        return host.split(']').next().and_then(|ip| ip[1..].parse::<std::net::Ipv6Addr>().ok()).is_some();
+    }
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name).to_ascii_lowercase();
+    name.parse::<std::net::Ipv4Addr>().is_ok()
+        || name == "localhost"
+        || name.ends_with(".localhost")
+        || extra.contains(&name)
+}
+
+async fn refuse_unknown_hosts(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    if !host_allowed(header_str(req.headers(), header::HOST), &st.allowed_hosts) {
+        let msg = "unknown host name; to serve this site under it, add it to TTS_ALLOWED_HOSTS";
+        return ApiError::new(StatusCode::FORBIDDEN, msg).into_response();
+    }
+    next.run(req).await
 }
 
 fn header_str(h: &HeaderMap, name: header::HeaderName) -> Option<&str> {
@@ -585,6 +620,23 @@ mod tests {
         assert!(same_origin(Some("http://127.0.0.1:8000"), Some("127.0.0.1:8000")));
         assert!(!same_origin(Some("https://evil.example"), Some("127.0.0.1:8000")));
         assert!(!same_origin(Some("http://127.0.0.1:9999"), Some("127.0.0.1:8000")));
+    }
+
+    #[test]
+    fn host_rules() {
+        let none: Vec<String> = vec![];
+        for ok in
+            ["127.0.0.1:8000", "localhost:8000", "LOCALHOST", "app.localhost:8000", "192.168.1.20:8000", "[::1]:8000"]
+        {
+            assert!(host_allowed(Some(ok), &none), "{ok}");
+        }
+        for bad in
+            ["evil.example:8000", "evil.example", "127.0.0.1.evil.example", "[evil]:8000", "localhost.evil.example"]
+        {
+            assert!(!host_allowed(Some(bad), &none), "{bad}");
+        }
+        assert!(host_allowed(Some("my-box.lan:8000"), &["my-box.lan".to_string()]));
+        assert!(host_allowed(None, &none));
     }
 
     #[test]
