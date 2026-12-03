@@ -73,6 +73,10 @@ pub(crate) mod tests {
             Spy { inner: mock(), calls: Mutex::new(vec![]), scores: Mutex::new(0) }
         }
 
+        pub fn requests(&self) -> Vec<GenRequest> {
+            self.calls.lock().unwrap().clone()
+        }
+
         pub fn prompts(&self) -> Vec<String> {
             self.calls.lock().unwrap().iter().map(|r| r.prompt.clone()).collect()
         }
