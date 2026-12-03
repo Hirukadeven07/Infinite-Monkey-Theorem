@@ -1,7 +1,6 @@
+# Only for testing the Colab side (colab/gateway.py) locally; the app itself is the Rust binary.
 fastapi
 uvicorn[standard]
 httpx
-websockets
-math-verify[antlr4_13_2]==0.9.0
 pytest
 pytest-asyncio

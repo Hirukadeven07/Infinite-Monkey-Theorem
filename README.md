@@ -12,22 +12,15 @@ Watch a small language model (Qwen3) solve math problems many times at once, and
 
 ## What you need
 
-- Python 3.11 or newer
+- [Rust](https://rustup.rs) (stable)
 - A Google Colab account with a GPU (L4 or A100 recommended)
-
-## Setup (once)
-
-```bash
-python -m venv .venv
-.venv/Scripts/pip install -r requirements.txt      # macOS/Linux: .venv/bin/pip
-```
 
 ## Get started
 
 1. **Start the models.** Open `colab/tts_server.ipynb` in Colab, choose a GPU runtime, and click **Run all**. The first run takes 5–15 minutes.
-2. **Start the site.** Run the command below, then open <http://127.0.0.1:8000>.
+2. **Start the site.** Run the command below, then open <http://127.0.0.1:8000>. The first build takes a minute or two, and the first start downloads MATH-500 (about 450 KB).
    ```bash
-   .venv/Scripts/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+   cargo run --release
    ```
 3. **Connect them.** Click the backend pill in the site's top-right corner, choose **Colab**, and paste the **URL** and **TOKEN** printed by the notebook's last cell. Both change every session.
 
@@ -37,6 +30,15 @@ Until you connect, the site uses a fake model so you can try it offline.
 
 - **Live:** pick a question, a method and how many answers to generate, press **Run**, and watch the answers stream in.
 - **Bench:** run a set of MATH-500 questions and compare each method's accuracy against a single-answer baseline. If Colab disconnects, press **Resume** to continue.
+
+## Development
+
+```bash
+cargo test                                   # the app: grader, methods, bench, server
+pip install -r requirements.txt && pytest    # the Colab side: gateway and notebook
+```
+
+Settings come from environment variables: `TTS_PORT` (default 8000), `TTS_HOST`, `TTS_DB` (default `runs/tts.db`), `TTS_DATA` (default `data/math500.jsonl`) and `TTS_MOCK_DELAY` (seconds per word for the fake model).
 
 ## When you're done
 
