@@ -373,9 +373,9 @@ impl BenchRunner {
             }
         };
         detail["final_answer"] = json!(res.final_answer);
-        self.store.add_samples(run_id, &q.id, item.name(), budget, &res.samples).map_err(db)?;
-        self.store.save_rows(run_id, &rows).map_err(db)?;
-        self.store.mark_done(run_id, &q.id, item.name(), budget, gpu(ctx).as_deref(), &detail).map_err(db)
+        self.store
+            .finish_item(run_id, &q.id, item.name(), budget, &res.samples, &rows, gpu(ctx).as_deref(), &detail)
+            .map_err(db)
     }
 }
 
