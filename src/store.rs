@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -82,6 +82,26 @@ impl Store {
     fn init(conn: Connection) -> StoreResult<Store> {
         conn.execute_batch(SCHEMA)?;
         Ok(Store { db: Mutex::new(conn) })
+    }
+
+    /// Run `f` on tokio's blocking thread pool. Use this from async code: a SQLite call (or
+    /// waiting for the lock while another one runs) would otherwise hold up every task on the
+    /// caller's runtime thread.
+    pub async fn call<T, F>(self: &Arc<Self>, f: F) -> StoreResult<T>
+    where
+        F: FnOnce(&Store) -> StoreResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let me = Arc::clone(self);
+        match tokio::task::spawn_blocking(move || f(&me)).await {
+            Ok(res) => res,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // Only when the runtime is shutting down.
+            Err(e) => Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                Some(e.to_string()),
+            )),
+        }
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Connection) -> StoreResult<T>) -> StoreResult<T> {
@@ -296,6 +316,43 @@ fn insert_done(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// While another thread holds the database (a long write), waiting for the store must not
+    /// freeze the async thread the caller runs on: other tasks there keep going.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_busy_database_does_not_block_the_runtime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let st = Arc::new(Store::in_memory().unwrap());
+        let rid = st.create_run("bench", &json!({}), &json!({})).unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let st = Arc::clone(&st);
+            std::thread::spawn(move || {
+                let _db = st.db.lock().unwrap();
+                held_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            })
+        };
+        held_rx.recv().unwrap();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let run = st.call(move |s| s.get_run(rid)).await.unwrap();
+        assert_eq!(run.unwrap().id, rid);
+        ticker.abort();
+        holder.join().unwrap();
+        let n = ticks.load(Ordering::SeqCst);
+        assert!(n >= 5, "other tasks ran {n} times in 300 ms");
+    }
 
     #[test]
     fn roundtrip() {

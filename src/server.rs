@@ -381,10 +381,16 @@ async fn live_run_inner(st: &AppState, msg: &Value, tx: &UnboundedSender<Value>)
     let config = json!({"question_id": q.id, "method": method, "budget": budget, "mock": backend.is_mock(),
                         "final_answer": result.final_answer, "correct": result.correct});
     let db = |e: rusqlite::Error| Error::Internal(format!("database: {e}"));
-    let run_id = st.store.create_run("live", &config, &lock_for(&backend.info(), &st.sampling)).map_err(db)?;
-    st.store.set_status(run_id, "done").map_err(db)?;
-    st.store.add_samples(run_id, &q.id, method, budget as i64, &result.samples).map_err(db)?;
-    Ok(())
+    let lock = lock_for(&backend.info(), &st.sampling);
+    let (qid, method) = (q.id.clone(), method.to_string());
+    st.store
+        .call(move |s| {
+            let run_id = s.create_run("live", &config, &lock)?;
+            s.set_status(run_id, "done")?;
+            s.add_samples(run_id, &qid, &method, budget as i64, &result.samples)
+        })
+        .await
+        .map_err(db)
 }
 
 async fn live(State(st): State<Arc<AppState>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
@@ -440,8 +446,8 @@ async fn live_socket(st: Arc<AppState>, socket: WebSocket) {
 
 // -- bench -----------------------------------------------------------------------------------
 
-fn require_run(st: &AppState, id: i64) -> AppResult<Run> {
-    match st.store.get_run(id) {
+async fn require_run(st: &AppState, id: i64) -> AppResult<Run> {
+    match st.store.call(move |s| s.get_run(id)).await {
         Ok(Some(run)) if run.kind == "bench" => Ok(run),
         _ => Err(ApiError::new(StatusCode::NOT_FOUND, "no such bench run")),
     }
@@ -454,8 +460,8 @@ async fn require_connected(be: &Arc<dyn Backend>) -> AppResult<()> {
     Err(ApiError::new(StatusCode::CONFLICT, "backend is not connected - is the Colab notebook still running?"))
 }
 
-fn progress(st: &AppState, id: i64) -> Value {
-    st.bench.progress(id).unwrap_or(Value::Null)
+async fn progress(st: &AppState, id: i64) -> Value {
+    st.bench.progress(id).await.unwrap_or(Value::Null)
 }
 
 async fn start_bench(State(st): State<Arc<AppState>>, body: Bytes) -> AppResult<Json<Value>> {
@@ -471,16 +477,16 @@ async fn start_bench(State(st): State<Arc<AppState>>, body: Bytes) -> AppResult<
     let be = st.backend();
     require_connected(&be).await?;
     let run_id =
-        st.bench.start(cfg, be).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        st.bench.start(cfg, be).await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({"run_id": run_id})))
 }
 
 async fn resume_bench(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> AppResult<Json<Value>> {
-    require_run(&st, id)?;
+    require_run(&st, id).await?;
     let be = st.backend();
     require_connected(&be).await?;
-    match st.bench.resume(id, be) {
-        Ok(()) => Ok(Json(progress(&st, id))),
+    match st.bench.resume(id, be).await {
+        Ok(()) => Ok(Json(progress(&st, id).await)),
         Err(e @ ResumeError::ConfigMismatch(_)) => {
             let ResumeError::ConfigMismatch(keys) = &e else { unreachable!() };
             Err(ApiError(StatusCode::CONFLICT, json!({"detail": e.to_string(), "keys": keys})))
@@ -490,10 +496,10 @@ async fn resume_bench(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> A
 }
 
 async fn stop_bench(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> AppResult<Json<Value>> {
-    require_run(&st, id)?;
+    require_run(&st, id).await?;
     st.bench.stop(id);
     st.bench.wait(id).await;
-    Ok(Json(progress(&st, id)))
+    Ok(Json(progress(&st, id).await))
 }
 
 #[derive(Deserialize)]
@@ -506,28 +512,33 @@ async fn runs(State(st): State<Arc<AppState>>, Query(q): Query<KindQuery>) -> Ap
     if kind != "bench" && kind != "live" {
         return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "kind must be 'bench' or 'live'"));
     }
-    let list =
-        st.store.list_runs(&kind).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(
-        list.into_iter()
-            .map(|r| {
-                let mut v = serde_json::to_value(&r).unwrap();
-                if kind == "bench" {
-                    v["progress"] = progress(&st, r.id);
-                }
-                v
-            })
-            .collect(),
-    ))
+    let k = kind.clone();
+    let list = st
+        .store
+        .call(move |s| s.list_runs(&k))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut out = Vec::with_capacity(list.len());
+    for r in list {
+        let mut v = serde_json::to_value(&r).unwrap();
+        if kind == "bench" {
+            v["progress"] = progress(&st, r.id).await;
+        }
+        out.push(v);
+    }
+    Ok(Json(out))
 }
 
-fn rows_of(st: &AppState, id: i64) -> AppResult<Vec<crate::metrics::ResultRow>> {
-    st.store.rows(id).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+async fn rows_of(st: &AppState, id: i64) -> AppResult<Vec<crate::metrics::ResultRow>> {
+    st.store
+        .call(move |s| s.rows(id))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn bench_metrics(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> AppResult<Json<Value>> {
-    let run = require_run(&st, id)?;
-    let rows = rows_of(&st, id)?;
+    let run = require_run(&st, id).await?;
+    let rows = rows_of(&st, id).await?;
     let levels = &st.levels;
     let cur = curves(&rows);
     let mut by: BTreeMap<(String, i64), Vec<&crate::metrics::ResultRow>> = BTreeMap::new();
@@ -542,7 +553,7 @@ async fn bench_metrics(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> 
     }
     let seed = run.config.get("seed").and_then(Value::as_i64).unwrap_or(0);
     Ok(Json(json!({
-        "progress": progress(&st, id),
+        "progress": progress(&st, id).await,
         "baseline": cur.get(BASELINE).and_then(|c| c.get(&1)),
         "by_level": level_table(&rows, levels),
         "compute_optimal": compute_optimal(&rows, levels, seed),
@@ -572,10 +583,10 @@ fn csv_field(s: &str) -> String {
 }
 
 async fn export_csv(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> AppResult<Response> {
-    require_run(&st, id)?;
+    require_run(&st, id).await?;
     let levels = &st.levels;
     let mut out = String::from("run_id,question_id,level,method,budget,accuracy,tokens,seconds\n");
-    for r in rows_of(&st, id)? {
+    for r in rows_of(&st, id).await? {
         let level = levels.get(&r.question_id).map_or(String::new(), i64::to_string);
         out += &format!(
             "{id},{},{level},{},{},{},{},{}\n",
@@ -596,9 +607,10 @@ async fn export_csv(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> App
 }
 
 async fn export_json(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> AppResult<Response> {
-    let run = require_run(&st, id)?;
+    let run = require_run(&st, id).await?;
     let levels = &st.levels;
-    let rows: Vec<Value> = rows_of(&st, id)?
+    let rows: Vec<Value> = rows_of(&st, id)
+        .await?
         .into_iter()
         .map(|r| {
             json!({"question_id": r.question_id, "level": levels.get(&r.question_id), "method": r.method,
