@@ -15,6 +15,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::{timeout, Instant};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tracing::{info, warn};
 
 use crate::backend::{Backend, GenRequest, GenStream};
 use crate::schema::{Done, Error, GenEvent, Result};
@@ -154,7 +155,7 @@ impl Inner {
         let mut last_seen = Instant::now();
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await;
-        loop {
+        let why = loop {
             tokio::select! {
                 msg = read.next() => match msg {
                     Some(Ok(Message::Text(t))) => {
@@ -169,23 +170,28 @@ impl Inner {
                             let _ = q.send(Ok(msg));
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Close(frame))) => break format!("the gateway closed it ({frame:?})"),
+                    None => break "the socket ended".to_string(),
+                    Some(Err(e)) => break e.to_string(),
                     Some(Ok(_)) => last_seen = Instant::now(), // ping / pong
                 },
                 _ = ping.tick() => {
                     if last_seen.elapsed() > DEAD_AFTER {
-                        break;
+                        break format!("no reply for {} s", DEAD_AFTER.as_secs());
                     }
                     let mut sink = self.sink.lock().await;
                     if let Some(s) = sink.as_mut() {
-                        if s.send(Message::Ping(Vec::new().into())).await.is_err() {
-                            break;
+                        if let Err(e) = s.send(Message::Ping(Vec::new().into())).await {
+                            break format!("ping failed: {e}");
                         }
                     }
                 }
             }
-        }
+        };
         if self.generation.load(Ordering::SeqCst) == gen {
+            if !self.closed.load(Ordering::SeqCst) {
+                warn!("lost the connection to the Colab gateway: {why}");
+            }
             self.connected.store(false, Ordering::SeqCst);
             *self.sink.lock().await = None;
         }
@@ -205,7 +211,10 @@ impl Inner {
         }
         let _guard = self.connect_lock.lock().await;
         if !self.connected.load(Ordering::SeqCst) && !self.closed.load(Ordering::SeqCst) {
-            let _ = self.connect().await;
+            match self.connect().await {
+                Ok(_) => info!("reconnected to the Colab gateway"),
+                Err(e) => warn!("could not reconnect to the Colab gateway: {e}"),
+            }
         }
         self.connected.load(Ordering::SeqCst)
     }

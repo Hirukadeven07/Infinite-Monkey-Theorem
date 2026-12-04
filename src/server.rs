@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::task::JoinHandle;
+use tracing::{info, warn};
 
 use crate::backend::Backend;
 use crate::bench::{lock_for, BenchConfig, BenchRunner, ResumeError};
@@ -88,6 +89,9 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.0.is_server_error() {
+            warn!(status = self.0.as_u16(), "{}", self.1);
+        }
         (self.0, Json(self.1)).into_response()
     }
 }
@@ -95,6 +99,7 @@ impl IntoResponse for ApiError {
 /// Load MATH-500, downloading it on first use.
 async fn load_questions(path: &std::path::Path) -> Result<Vec<Question>, String> {
     if !path.exists() {
+        info!("downloading MATH-500 to {}", path.display());
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -117,10 +122,16 @@ async fn load_questions(path: &std::path::Path) -> Result<Vec<Question>, String>
 impl AppState {
     pub async fn new(cfg: Config) -> Result<Arc<AppState>, String> {
         let questions = Arc::new(load_questions(&cfg.data).await?);
+        info!("{} questions from {}", questions.len(), cfg.data.display());
         let store = Arc::new(Store::open(&cfg.db).map_err(|e| format!("{}: {e}", cfg.db.display()))?);
+        info!("results in {}", cfg.db.display());
         // Runs interrupted by a restart can be resumed.
         for run in store.list_runs("bench").map_err(|e| e.to_string())? {
             if run.status == "running" {
+                info!(
+                    run = run.id,
+                    "bench was running when the app last stopped; marked stopped, resume it from the UI"
+                );
                 let _ = store.set_status(run.id, "stopped");
             }
         }
@@ -230,6 +241,7 @@ pub fn host_allowed(host: Option<&str>, extra: &[String]) -> bool {
 async fn refuse_unknown_hosts(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if !host_allowed(header_str(req.headers(), header::HOST), &st.allowed_hosts) {
         let msg = "unknown host name; to serve this site under it, add it to TTS_ALLOWED_HOSTS";
+        warn!(host = ?header_str(req.headers(), header::HOST).unwrap_or(""), path = req.uri().path(), "refused: {msg}");
         return ApiError::new(StatusCode::FORBIDDEN, msg).into_response();
     }
     next.run(req).await
@@ -244,6 +256,7 @@ async fn refuse_cross_site_writes(req: Request, next: Next) -> Response {
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let h = req.headers();
     if !safe && !same_origin(header_str(h, header::ORIGIN), header_str(h, header::HOST)) {
+        warn!(origin = ?header_str(h, header::ORIGIN).unwrap_or(""), path = req.uri().path(), "refused a cross-site request");
         return ApiError::new(StatusCode::FORBIDDEN, "cross-site request refused").into_response();
     }
     next.run(req).await
@@ -299,6 +312,9 @@ async fn set_backend(State(st): State<Arc<AppState>>, body: Bytes) -> AppResult<
         }
     };
     st.set_backend(new.clone()).await;
+    let info = new.info();
+    let gpu = info.get("gpu").and_then(Value::as_str).unwrap_or("-");
+    info!(gpu, "switched to the {} backend", new.kind());
     Ok(Json(backend_view(&new)))
 }
 
@@ -357,6 +373,7 @@ fn budget_of(msg: &Value) -> Result<usize, Error> {
 
 async fn live_run(st: Arc<AppState>, msg: Value, tx: UnboundedSender<Value>) {
     if let Err(e) = live_run_inner(&st, &msg, &tx).await {
+        warn!("live run failed: {e}");
         // Never leave the UI waiting on a run that died.
         let _ = tx.send(json!({"type": "error", "message": e.to_string()}));
     }
@@ -395,6 +412,7 @@ async fn live_run_inner(st: &AppState, msg: &Value, tx: &UnboundedSender<Value>)
 
 async fn live(State(st): State<Arc<AppState>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
     if !same_origin(header_str(&headers, header::ORIGIN), header_str(&headers, header::HOST)) {
+        warn!(origin = ?header_str(&headers, header::ORIGIN).unwrap_or(""), "refused a cross-site live socket");
         return ApiError::new(StatusCode::FORBIDDEN, "cross-site request refused").into_response();
     }
     ws.on_upgrade(move |socket| live_socket(st, socket))

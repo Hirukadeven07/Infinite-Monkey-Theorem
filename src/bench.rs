@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
 
 use crate::backend::Backend;
 use crate::data::stratified_subset;
@@ -210,6 +211,13 @@ impl BenchRunner {
         config["gpu"] = info.get("gpu").cloned().unwrap_or(Value::Null);
         let lock = lock_for(&info, &self.sampling);
         let run_id = self.store.call(move |s| s.create_run("bench", &config, &lock)).await.map_err(db)?;
+        info!(
+            run = run_id,
+            items = bench_items(&cfg, &self.questions).len(),
+            concurrency = cfg.concurrency,
+            backend = backend.kind(),
+            "bench started"
+        );
         self.launch(run_id, cfg, backend).await?;
         Ok(run_id)
     }
@@ -232,6 +240,7 @@ impl BenchRunner {
         if !diff.is_empty() {
             return Err(ResumeError::ConfigMismatch(diff));
         }
+        info!(run = run_id, "bench resumed");
         let _ = self.launch(run_id, BenchConfig::from_stored(&run.config), backend).await;
         Ok(())
     }
@@ -308,6 +317,7 @@ impl BenchRunner {
                     // Deterministic per-request failure (e.g. prompt too long): retrying on resume
                     // would fail again, so record it and leave it out of the metrics.
                     Err(Error::Job(msg)) => {
+                        warn!(run = run_id, question = %q.id, item = item.name(), budget, "item failed, skipped: {msg}");
                         let (qid, gpu) = (q.id.clone(), gpu(&ctx));
                         me.store
                             .call(move |s| {
@@ -348,7 +358,16 @@ impl BenchRunner {
             }
             Some(Ok(())) => unreachable!(),
         };
+        match status {
+            "done" | "stopped" => info!(run = run_id, "bench {status}"),
+            "paused" => warn!(run = run_id, "bench paused, resume it once the backend is back: {}", self.error(run_id)),
+            _ => error!(run = run_id, "bench failed: {}", self.error(run_id)),
+        }
         let _ = self.store.call(move |s| s.set_status(run_id, status)).await;
+    }
+
+    fn error(&self, run_id: i64) -> String {
+        self.errors.lock().unwrap().get(&run_id).cloned().unwrap_or_default()
     }
 
     async fn run_item(

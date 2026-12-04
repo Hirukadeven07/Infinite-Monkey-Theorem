@@ -39,7 +39,7 @@ python -m tools.fake_gateway --token t0k     # then, in another terminal, the Ru
 MONKEY_GATEWAY_URL=http://127.0.0.1:8765 MONKEY_GATEWAY_TOKEN=t0k cargo test -- --ignored
 ```
 
-Settings come from environment variables: `TTS_PORT` (default 8000), `TTS_HOST`, `TTS_DB` (default `runs/tts.db`), `TTS_DATA` (default `data/math500.jsonl`), `TTS_MOCK_DELAY` (seconds per word for the fake model), `TTS_OPEN_BROWSER` (`0` to not open the browser at start) and `TTS_ALLOWED_HOSTS`. The site answers only to IP addresses and `localhost`, so other websites can't reach it through DNS rebinding. To open it under a host name, such as `my-pc.lan` on your network, list that name in `TTS_ALLOWED_HOSTS` (comma-separated).
+Settings come from environment variables: `TTS_PORT` (default 8000), `TTS_HOST`, `TTS_DB` (default `runs/tts.db`), `TTS_DATA` (default `data/math500.jsonl`), `TTS_MOCK_DELAY` (seconds per word for the fake model), `TTS_OPEN_BROWSER` (`0` to not open the browser at start), `TTS_LOG` (how much the console window logs, such as `debug`; default `info`) and `TTS_ALLOWED_HOSTS`. The site answers only to IP addresses and `localhost`, so other websites can't reach it through DNS rebinding. To open it under a host name, such as `my-pc.lan` on your network, list that name in `TTS_ALLOWED_HOSTS` (comma-separated).
 
 ## Moving from the Python version
 
