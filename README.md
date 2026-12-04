@@ -18,7 +18,7 @@ Watch a small language model (Qwen3) solve math problems many times at once, and
 ## Get started
 
 1. **Start the models.** Open the notebook in Colab ([open it from GitHub](https://colab.research.google.com/github/Hirukadeven07/Infinite-Monkey-Theorem/blob/main/colab/tts_server.ipynb), or upload `tts_server.ipynb` from the download), choose a GPU runtime, and click **Run all**. The first run takes 5–15 minutes.
-2. **Start the site.** Unzip the download and start `infinite-monkey` (on Windows, double-click `infinite-monkey.exe`), then open <http://127.0.0.1:8000>. The first start downloads MATH-500 (about 450 KB) and keeps it, with your results, in `data/` and `runs/` next to where you started it.
+2. **Start the site.** Unzip the download and start `infinite-monkey` (on Windows, double-click `infinite-monkey.exe`). The site opens in your browser at <http://127.0.0.1:8000>. The first start downloads MATH-500 (about 450 KB) and keeps it, with your results, in `data/` and `runs/` next to where you started it.
    - On macOS and Linux, start it from a terminal in the unzipped folder: `./infinite-monkey`. If macOS says it can't check the app for malware, run `xattr -d com.apple.quarantine infinite-monkey` once.
    - To build it yourself instead, run `cargo run --release` in this repository. The first build takes a minute or two.
 3. **Connect them.** Click the backend pill in the site's top-right corner, choose **Colab**, and paste the **URL** and **TOKEN** printed by the notebook's last cell. Both change every session.
@@ -39,7 +39,7 @@ python -m tools.fake_gateway --token t0k     # then, in another terminal, the Ru
 MONKEY_GATEWAY_URL=http://127.0.0.1:8765 MONKEY_GATEWAY_TOKEN=t0k cargo test -- --ignored
 ```
 
-Settings come from environment variables: `TTS_PORT` (default 8000), `TTS_HOST`, `TTS_DB` (default `runs/tts.db`), `TTS_DATA` (default `data/math500.jsonl`), `TTS_MOCK_DELAY` (seconds per word for the fake model) and `TTS_ALLOWED_HOSTS`. The site answers only to IP addresses and `localhost`, so other websites can't reach it through DNS rebinding. To open it under a host name, such as `my-pc.lan` on your network, list that name in `TTS_ALLOWED_HOSTS` (comma-separated).
+Settings come from environment variables: `TTS_PORT` (default 8000), `TTS_HOST`, `TTS_DB` (default `runs/tts.db`), `TTS_DATA` (default `data/math500.jsonl`), `TTS_MOCK_DELAY` (seconds per word for the fake model), `TTS_OPEN_BROWSER` (`0` to not open the browser at start) and `TTS_ALLOWED_HOSTS`. The site answers only to IP addresses and `localhost`, so other websites can't reach it through DNS rebinding. To open it under a host name, such as `my-pc.lan` on your network, list that name in `TTS_ALLOWED_HOSTS` (comma-separated).
 
 ## Moving from the Python version
 

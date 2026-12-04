@@ -1,6 +1,7 @@
 pub mod aggregate;
 pub mod backend;
 pub mod bench;
+pub mod browser;
 pub mod colab;
 pub mod data;
 pub mod grading;
