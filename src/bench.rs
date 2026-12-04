@@ -203,18 +203,23 @@ impl BenchRunner {
         })
     }
 
-    pub fn start(self: &Arc<Self>, cfg: BenchConfig, backend: Arc<dyn Backend>) -> Result<i64> {
+    pub async fn start(self: &Arc<Self>, cfg: BenchConfig, backend: Arc<dyn Backend>) -> Result<i64> {
         let info = backend.info();
         let mut config = serde_json::to_value(&cfg).unwrap();
         config["mock"] = json!(backend.is_mock());
         config["gpu"] = info.get("gpu").cloned().unwrap_or(Value::Null);
-        let run_id = self.store.create_run("bench", &config, &lock_for(&info, &self.sampling)).map_err(db)?;
-        self.launch(run_id, cfg, backend)?;
+        let lock = lock_for(&info, &self.sampling);
+        let run_id = self.store.call(move |s| s.create_run("bench", &config, &lock)).await.map_err(db)?;
+        self.launch(run_id, cfg, backend).await?;
         Ok(run_id)
     }
 
-    pub fn resume(self: &Arc<Self>, run_id: i64, backend: Arc<dyn Backend>) -> std::result::Result<(), ResumeError> {
-        let run = self.store.get_run(run_id).ok().flatten().ok_or(ResumeError::NotFound)?;
+    pub async fn resume(
+        self: &Arc<Self>,
+        run_id: i64,
+        backend: Arc<dyn Backend>,
+    ) -> std::result::Result<(), ResumeError> {
+        let run = self.store.call(move |s| s.get_run(run_id)).await.ok().flatten().ok_or(ResumeError::NotFound)?;
         if self.is_running(run_id) {
             return Ok(());
         }
@@ -227,7 +232,7 @@ impl BenchRunner {
         if !diff.is_empty() {
             return Err(ResumeError::ConfigMismatch(diff));
         }
-        let _ = self.launch(run_id, BenchConfig::from_stored(&run.config), backend);
+        let _ = self.launch(run_id, BenchConfig::from_stored(&run.config), backend).await;
         Ok(())
     }
 
@@ -249,7 +254,13 @@ impl BenchRunner {
         }
     }
 
-    pub fn progress(&self, run_id: i64) -> Option<Value> {
+    /// The run's status, item counts and ETA, read on the blocking pool (see [`Store::call`]).
+    pub async fn progress(self: &Arc<Self>, run_id: i64) -> Option<Value> {
+        let me = Arc::clone(self);
+        tokio::task::spawn_blocking(move || me.progress_now(run_id)).await.ok().flatten()
+    }
+
+    fn progress_now(&self, run_id: i64) -> Option<Value> {
         let run = self.store.get_run(run_id).ok().flatten()?;
         let cfg = BenchConfig::from_stored(&run.config);
         let total = bench_items(&cfg, &self.questions).len();
@@ -267,9 +278,9 @@ impl BenchRunner {
                     "error": self.errors.lock().unwrap().get(&run_id)}))
     }
 
-    fn launch(self: &Arc<Self>, run_id: i64, cfg: BenchConfig, backend: Arc<dyn Backend>) -> Result<()> {
+    async fn launch(self: &Arc<Self>, run_id: i64, cfg: BenchConfig, backend: Arc<dyn Backend>) -> Result<()> {
         self.errors.lock().unwrap().remove(&run_id);
-        self.store.set_status(run_id, "running").map_err(db)?;
+        self.store.call(move |s| s.set_status(run_id, "running")).await.map_err(db)?;
         let cancel = CancellationToken::new();
         let (me, token) = (Arc::clone(self), cancel.clone());
         let handle = tokio::spawn(async move { me.run(run_id, cfg, backend, token).await });
@@ -278,7 +289,7 @@ impl BenchRunner {
     }
 
     async fn run(self: Arc<Self>, run_id: i64, cfg: BenchConfig, backend: Arc<dyn Backend>, cancel: CancellationToken) {
-        let done = self.store.done_items(run_id).unwrap_or_default();
+        let done = self.store.call(move |s| s.done_items(run_id)).await.unwrap_or_default();
         let todo: Vec<_> = bench_items(&cfg, &self.questions)
             .into_iter()
             .filter(|(q, item, b)| !done.contains(&(q.id.clone(), item.name().to_string(), *b)))
@@ -296,10 +307,15 @@ impl BenchRunner {
                 let res = match me.run_item(run_id, &cfg, &ctx, &q, item, budget).await {
                     // Deterministic per-request failure (e.g. prompt too long): retrying on resume
                     // would fail again, so record it and leave it out of the metrics.
-                    Err(Error::Job(msg)) => me
-                        .store
-                        .mark_done(run_id, &q.id, item.name(), budget, gpu(&ctx).as_deref(), &json!({"failed": msg}))
-                        .map_err(db),
+                    Err(Error::Job(msg)) => {
+                        let (qid, gpu) = (q.id.clone(), gpu(&ctx));
+                        me.store
+                            .call(move |s| {
+                                s.mark_done(run_id, &qid, item.name(), budget, gpu.as_deref(), &json!({"failed": msg}))
+                            })
+                            .await
+                            .map_err(db)
+                    }
                     other => other,
                 };
                 me.durations.lock().unwrap().entry(run_id).or_default().push(t0.elapsed().as_secs_f64());
@@ -332,7 +348,7 @@ impl BenchRunner {
             }
             Some(Ok(())) => unreachable!(),
         };
-        let _ = self.store.set_status(run_id, status);
+        let _ = self.store.call(move |s| s.set_status(run_id, status)).await;
     }
 
     async fn run_item(
@@ -373,8 +389,12 @@ impl BenchRunner {
             }
         };
         detail["final_answer"] = json!(res.final_answer);
+        let (qid, gpu) = (q.id.clone(), gpu(ctx));
         self.store
-            .finish_item(run_id, &q.id, item.name(), budget, &res.samples, &rows, gpu(ctx).as_deref(), &detail)
+            .call(move |s| {
+                s.finish_item(run_id, &qid, item.name(), budget, &res.samples, &rows, gpu.as_deref(), &detail)
+            })
+            .await
             .map_err(db)
     }
 }
@@ -462,7 +482,7 @@ mod tests {
     #[tokio::test]
     async fn completes_and_rows_present() {
         let (r, store) = runner();
-        let rid = r.start(cfg(), Arc::new(mock())).unwrap();
+        let rid = r.start(cfg(), Arc::new(mock())).await.unwrap();
         r.wait(rid).await;
         assert_eq!(store.get_run(rid).unwrap().unwrap().status, "done");
         assert_eq!(store.done_items(rid).unwrap().len(), TOTAL);
@@ -471,7 +491,7 @@ mod tests {
             assert!(c.contains_key(m), "{m}");
         }
         assert_eq!(c["bon"].keys().copied().collect::<Vec<_>>(), vec![1, 2, 4]);
-        let p = r.progress(rid).unwrap();
+        let p = r.progress(rid).await.unwrap();
         assert_eq!((p["done"].as_u64(), p["total"].as_u64()), (Some(TOTAL as u64), Some(TOTAL as u64)));
         assert_eq!(store.get_run(rid).unwrap().unwrap().config["mock"], true);
     }
@@ -479,22 +499,22 @@ mod tests {
     #[tokio::test]
     async fn backend_error_pauses_run() {
         let (r, store) = runner();
-        let rid = r.start(cfg(), flaky(3)).unwrap();
+        let rid = r.start(cfg(), flaky(3)).await.unwrap();
         r.wait(rid).await;
         assert_eq!(store.get_run(rid).unwrap().unwrap().status, "paused");
         assert!(store.done_items(rid).unwrap().len() < TOTAL);
-        assert!(r.progress(rid).unwrap()["error"].as_str().unwrap().contains("tunnel dropped"));
+        assert!(r.progress(rid).await.unwrap()["error"].as_str().unwrap().contains("tunnel dropped"));
     }
 
     #[tokio::test]
     async fn resume_skips_done_items() {
         let (r, store) = runner();
-        let rid = r.start(cfg(), flaky(3)).unwrap();
+        let rid = r.start(cfg(), flaky(3)).await.unwrap();
         r.wait(rid).await;
         assert_eq!(store.get_run(rid).unwrap().unwrap().status, "paused");
         let pools_done = store.done_items(rid).unwrap().iter().filter(|d| d.1 == "pool").count();
         let spy = Arc::new(Spy::new());
-        r.resume(rid, spy.clone()).unwrap();
+        r.resume(rid, spy.clone()).await.unwrap();
         r.wait(rid).await;
         assert_eq!(store.get_run(rid).unwrap().unwrap().status, "done");
         assert_eq!(store.done_items(rid).unwrap().len(), TOTAL);
@@ -506,21 +526,21 @@ mod tests {
     #[tokio::test]
     async fn resume_refuses_config_mismatch() {
         let (r, _) = runner();
-        let rid = r.start(cfg(), Arc::new(mock())).unwrap();
+        let rid = r.start(cfg(), Arc::new(mock())).await.unwrap();
         r.wait(rid).await;
         for key in ["prm_precision", "policy_dtype"] {
             let mut info = mock().info();
             info[key] = json!("4bit");
             let other = Arc::new(mock().with_info(info));
-            assert_eq!(r.resume(rid, other), Err(ResumeError::ConfigMismatch(vec![key.to_string()])));
+            assert_eq!(r.resume(rid, other).await, Err(ResumeError::ConfigMismatch(vec![key.to_string()])));
         }
-        assert_eq!(r.resume(999, Arc::new(mock())), Err(ResumeError::NotFound));
+        assert_eq!(r.resume(999, Arc::new(mock())).await, Err(ResumeError::NotFound));
     }
 
     #[tokio::test]
     async fn reference_run_only_pools() {
         let (r, store) = runner();
-        let rid = r.start(BenchConfig { reference: true, ..cfg() }, Arc::new(mock())).unwrap();
+        let rid = r.start(BenchConfig { reference: true, ..cfg() }, Arc::new(mock())).await.unwrap();
         r.wait(rid).await;
         let kinds: BTreeSet<String> = store.done_items(rid).unwrap().into_iter().map(|d| d.1).collect();
         assert_eq!(kinds, BTreeSet::from(["pool".to_string()]));
@@ -537,12 +557,12 @@ mod tests {
     #[tokio::test]
     async fn stop_marks_run_stopped_and_resumable() {
         let (r, store) = runner();
-        let rid = r.start(cfg(), Arc::new(mock().with_delay(0.01))).unwrap();
+        let rid = r.start(cfg(), Arc::new(mock().with_delay(0.01))).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         r.stop(rid);
         r.wait(rid).await;
         assert_eq!(store.get_run(rid).unwrap().unwrap().status, "stopped");
-        r.resume(rid, Arc::new(mock())).unwrap();
+        r.resume(rid, Arc::new(mock())).await.unwrap();
         r.wait(rid).await;
         assert_eq!(store.get_run(rid).unwrap().unwrap().status, "done");
         assert_eq!(store.done_items(rid).unwrap().len(), TOTAL);
@@ -559,9 +579,9 @@ mod tests {
             bad: Some(bad.problem.clone()),
             err: Error::Job("context length exceeded".into()),
         });
-        let rid = r.start(cfg(), be).unwrap();
+        let rid = r.start(cfg(), be).await.unwrap();
         r.wait(rid).await;
-        let p = r.progress(rid).unwrap();
+        let p = r.progress(rid).await.unwrap();
         assert_eq!(store.get_run(rid).unwrap().unwrap().status, "done");
         assert_eq!((p["failed"].as_u64(), p["done"].as_u64()), (Some(3), Some(TOTAL as u64)));
         assert!(!store.rows(rid).unwrap().iter().any(|row| row.question_id == bad.id));
@@ -571,7 +591,7 @@ mod tests {
     async fn never_requests_deltas_and_beam_skips_baseline() {
         let (r, _) = runner();
         let spy = Arc::new(Spy::new());
-        let rid = r.start(cfg(), spy.clone()).unwrap();
+        let rid = r.start(cfg(), spy.clone()).await.unwrap();
         r.wait(rid).await;
         let flags = spy.deltas_flags();
         assert!(!flags.is_empty() && !flags.iter().any(|d| *d));
@@ -579,7 +599,7 @@ mod tests {
         let (r, _) = runner();
         let spy = Arc::new(Spy::new());
         let c = BenchConfig { methods: vec![Item::Beam], beam_budgets: vec![4], ..cfg() };
-        let rid = r.start(c, spy.clone()).unwrap();
+        let rid = r.start(c, spy.clone()).await.unwrap();
         r.wait(rid).await;
         assert_eq!(spy.plain_calls(), 0);
     }
