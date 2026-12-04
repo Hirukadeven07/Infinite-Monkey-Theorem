@@ -286,7 +286,8 @@ async fn closed_backend_never_reconnects() {
     assert!(matches!(collect(&be, req("p", 1, true)).await, Err(Error::Backend(m)) if m.contains("not connected")));
 }
 
-/// Against a real colab/gateway.py. Run with a gateway serving the fake policy:
+/// Against a real colab/gateway.py serving the fake policy (CI runs this). Locally:
+/// `python -m tools.fake_gateway --token t0k`, then
 /// `MONKEY_GATEWAY_URL=http://127.0.0.1:8765 MONKEY_GATEWAY_TOKEN=t0k cargo test -- --ignored`
 #[tokio::test]
 #[ignore]
