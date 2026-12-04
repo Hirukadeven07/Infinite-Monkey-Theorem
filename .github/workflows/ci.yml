@@ -28,3 +28,32 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: python -m pytest -q
+
+  # The Rust client against the real colab/gateway.py (serving the fake model), so a protocol
+  # change on either side fails here instead of on Colab.
+  gateway-contract:
+    runs-on: ubuntu-latest
+    env:
+      MONKEY_GATEWAY_URL: http://127.0.0.1:8765
+      MONKEY_GATEWAY_TOKEN: t0k
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Start the gateway
+        run: |
+          python -m tools.fake_gateway --port 8765 --token "$MONKEY_GATEWAY_TOKEN" > gateway.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -sf -H "Authorization: Bearer $MONKEY_GATEWAY_TOKEN" "$MONKEY_GATEWAY_URL/health" && exit 0
+            sleep 1
+          done
+          cat gateway.log
+          exit 1
+      - run: cargo test --test colab_client -- --ignored
+      - if: failure()
+        run: cat gateway.log

@@ -36,6 +36,8 @@ Until you connect, the site uses a fake model so you can try it offline.
 ```bash
 cargo test                                   # the app: grader, methods, bench, server
 pip install -r requirements.txt && pytest    # the Colab side: gateway and notebook
+python -m tools.fake_gateway --token t0k     # then, in another terminal, the Rust client against it:
+MONKEY_GATEWAY_URL=http://127.0.0.1:8765 MONKEY_GATEWAY_TOKEN=t0k cargo test -- --ignored
 ```
 
 Settings come from environment variables: `TTS_PORT` (default 8000), `TTS_HOST`, `TTS_DB` (default `runs/tts.db`), `TTS_DATA` (default `data/math500.jsonl`), `TTS_MOCK_DELAY` (seconds per word for the fake model) and `TTS_ALLOWED_HOSTS`. The site answers only to IP addresses and `localhost`, so other websites can't reach it through DNS rebinding. To open it under a host name, such as `my-pc.lan` on your network, list that name in `TTS_ALLOWED_HOSTS` (comma-separated).
