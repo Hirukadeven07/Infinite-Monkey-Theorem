@@ -12,16 +12,15 @@ Watch a small language model (Qwen3) solve math problems many times at once, and
 
 ## What you need
 
-- [Rust](https://rustup.rs) (stable)
+- The app for your computer, from the [Releases](https://github.com/Hirukadeven07/Infinite-Monkey-Theorem/releases) page (or [Rust](https://rustup.rs) to build it yourself)
 - A Google Colab account with a GPU (L4 or A100 recommended)
 
 ## Get started
 
-1. **Start the models.** Open `colab/tts_server.ipynb` in Colab, choose a GPU runtime, and click **Run all**. The first run takes 5–15 minutes.
-2. **Start the site.** Run the command below, then open <http://127.0.0.1:8000>. The first build takes a minute or two, and the first start downloads MATH-500 (about 450 KB).
-   ```bash
-   cargo run --release
-   ```
+1. **Start the models.** Open the notebook in Colab ([open it from GitHub](https://colab.research.google.com/github/Hirukadeven07/Infinite-Monkey-Theorem/blob/main/colab/tts_server.ipynb), or upload `tts_server.ipynb` from the download), choose a GPU runtime, and click **Run all**. The first run takes 5–15 minutes.
+2. **Start the site.** Unzip the download and start `infinite-monkey` (on Windows, double-click `infinite-monkey.exe`), then open <http://127.0.0.1:8000>. The first start downloads MATH-500 (about 450 KB) and keeps it, with your results, in `data/` and `runs/` next to where you started it.
+   - On macOS and Linux, start it from a terminal in the unzipped folder: `./infinite-monkey`. If macOS says it can't check the app for malware, run `xattr -d com.apple.quarantine infinite-monkey` once.
+   - To build it yourself instead, run `cargo run --release` in this repository. The first build takes a minute or two.
 3. **Connect them.** Click the backend pill in the site's top-right corner, choose **Colab**, and paste the **URL** and **TOKEN** printed by the notebook's last cell. Both change every session.
 
 Until you connect, the site uses a fake model so you can try it offline.
@@ -46,7 +45,7 @@ Settings come from environment variables: `TTS_PORT` (default 8000), `TTS_HOST`,
 
 The site used to be a Python app started with uvicorn; it is now a single Rust program.
 
-- Install Rust, then start the site with `cargo run --release`. You no longer need the `.venv`, except to run the Colab-side tests.
+- Download the app from Releases, or install Rust and run `cargo run --release`. You no longer need the `.venv`, except to run the Colab-side tests.
 - Your existing `runs/tts.db` and `data/math500.jsonl` work as they are: old runs open, and paused benchmarks resume.
 - On first start the database switches to SQLite's WAL mode, which makes saving results much faster. Two files appear next to it, `tts.db-wal` and `tts.db-shm`. Copy them with `tts.db`, or stop the site before copying it.
 - `TTS_DB`, `TTS_DATA` and `TTS_MOCK_DELAY` mean what they did. Use `TTS_HOST` and `TTS_PORT` instead of uvicorn's `--host` and `--port`.
