@@ -28,18 +28,15 @@ async fn main() {
     let port = std::env::var("TTS_PORT").unwrap_or_else(|_| "8000".into());
     let state = match AppState::new(Config::from_env()).await {
         Ok(s) => s,
-        Err(e) => {
-            error!("{e}");
-            std::process::exit(1);
-        }
+        Err(e) => fail(&e),
     };
     let addr = format!("{host}:{port}");
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
-        Err(e) => {
-            error!("cannot listen on {addr}: {e}");
-            std::process::exit(1);
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => fail(&format!(
+            "cannot listen on {addr}: the port is in use. Is the app already running? Otherwise choose another port with TTS_PORT."
+        )),
+        Err(e) => fail(&format!("cannot listen on {addr}: {e}")),
     };
     let url = listener.local_addr().map(browser::page_url).unwrap_or_else(|_| format!("http://{addr}/"));
     info!("Infinite Monkey Theorem is running at {url}  (Ctrl+C to stop)");
@@ -55,4 +52,37 @@ async fn main() {
     }
     info!("stopping");
     state.shutdown().await;
+}
+
+/// Report a start-up error and exit. A double-clicked program gets a console window of its own
+/// that closes when it exits, which would hide the error, so wait for Enter first.
+fn fail(msg: &str) -> ! {
+    error!("{msg}");
+    if own_console() {
+        eprint!(
+            "
+Press Enter to close this window."
+        );
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    std::process::exit(1)
+}
+
+/// Whether this process is alone on its console: started by a double-click, not from a terminal.
+#[cfg(windows)]
+fn own_console() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut ids = [0u32; 2];
+    // SAFETY: `ids` has room for `ids.len()` process ids; the call writes at most that many and
+    // returns the total number attached (0 without a console).
+    unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) == 1 }
+}
+
+/// Elsewhere a program started from a file manager has no window to keep open.
+#[cfg(not(windows))]
+fn own_console() -> bool {
+    false
 }
